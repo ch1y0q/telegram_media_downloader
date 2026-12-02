@@ -744,7 +744,7 @@ async def forward_messages(
                     return pause_result()
             if message is None:
                 if on_unit is not None:
-                    await on_unit([mid])
+                    await on_unit([mid], sending=False)
                 if error == "SourceChatMismatch":
                     result["missing"].append(mid)
                     result.setdefault("skipped_other_chat", []).append(mid)
