@@ -13,6 +13,7 @@ from collections import defaultdict
 from contextlib import ExitStack
 from copy import copy
 from functools import partial
+from itertools import accumulate
 from typing import Any, Iterable, Optional
 
 MAX_MESSAGES = 10000
@@ -627,6 +628,8 @@ async def forward_messages(
     flood_wait_budget=None,
     restart_checkpoint=None,
     initialize=None,
+    group_sizes=None,
+    on_unit=None,
 ):
     """Forward exact IDs with an already connected client.
 
@@ -640,6 +643,15 @@ async def forward_messages(
     if group_mode == "force" and not drop_author:
         raise ValueError("force grouping requires drop_author=True")
     list_of_msg_ids = list(list_of_msg_ids)
+    boundaries = iter(())
+    if group_sizes is not None:
+        if (not isinstance(group_sizes, list)
+                or any(type(size) is not int or not 1 <= size <= GROUP_LIMIT for size in group_sizes)
+                or sum(group_sizes) != len(list_of_msg_ids)
+                or (group_mode == 'split' and any(size != 1 for size in group_sizes))):
+            raise ValueError('invalid forwarding group layout')
+        boundaries = accumulate(group_sizes)
+    boundary = next(boundaries, None)
     flood = _FloodControl(flood_wait_budget, should_pause, restart_checkpoint) if flood_wait_budget is not None else None
     transfer = _TransferProgress(on_status, flood=flood) if on_status is not None or flood else None
     result = {"requested": len(list_of_msg_ids), "sent": 0, "missing": [], "failed": [], "receipts": []}
@@ -664,6 +676,8 @@ async def forward_messages(
         return result
 
     async def deliver(unit):
+        if on_unit is not None:
+            await on_unit([m.id for m in unit])
         if flood is not None:
             done = result['sent'] + len(result['missing']) + len(result['failed'])
             end = done + len(unit)
@@ -711,16 +725,26 @@ async def forward_messages(
         if source.id == destination.id:
             raise ValueError("source and destination must differ")
         protected = bool(getattr(source, "has_protected_content", False))
+        position = 0
         async for mid, message, error in _selected(
             client, source.id, list_of_msg_ids, batch_size, transfer
         ):
             if should_pause is not None and should_pause():
                 return pause_result()
+            if position == boundary:
+                for unit in planner.feed(None):
+                    await deliver(unit)
+                boundary = next(boundaries, None)
+                if should_pause is not None and should_pause():
+                    return pause_result()
+            position += 1
             for unit in planner.feed(message):
                 await deliver(unit)
                 if should_pause is not None and should_pause():
                     return pause_result()
             if message is None:
+                if on_unit is not None:
+                    await on_unit([mid])
                 if error == "SourceChatMismatch":
                     result["missing"].append(mid)
                     result.setdefault("skipped_other_chat", []).append(mid)
