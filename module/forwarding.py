@@ -460,7 +460,7 @@ def _confirmed(response, count, dst) -> list[Any]:
 
 async def send_unit(
     client, messages, dst, *, drop_author=True, protected=False, on_status=None, flood=None,
-    flood_wait_budget=None, flood_checkpoint=None,
+    flood_wait_budget=None, flood_checkpoint=None, video_uploads=None,
 ) -> list[Any]:
     """Send an already received/planned unit exactly once except explicit FloodWait."""
     unit = list(messages)
@@ -493,7 +493,7 @@ async def send_unit(
         # The caller owns this unit's receipt and can distinguish a rejected RPC.
         flood.unit = (0, len(unit))
     progress = _TransferProgress(on_status, unit_size=len(unit), flood=flood) if on_status is not None or flood else None
-    if any(protected_media):
+    if any(protected_media) and not video_uploads:
         required = sum(getattr(getattr(m, media_kind(m), None), 'file_size', 0) or 0 for m,needed in zip(unit,protected_media) if needed)
         if shutil.disk_usage(tempfile.gettempdir()).free < required + 64 * 1024 * 1024:
             raise OSError('insufficient temporary disk space')
@@ -504,7 +504,25 @@ async def send_unit(
     # Real SDK RPCs retry in scoped.invoke. Never replay a high-level send if
     # result parsing encounters a FloodWait *after* Telegram accepted the send.
     send = partial(_flood_retry, progress=progress) if scoped is client and flood_wait_budget is None else _once
-    if len(unit) == 1:
+    if video_uploads:
+        if not drop_author or set(video_uploads) != set(ids) or any(media_kind(m) != "document" for m in unit):
+            raise ValueError("invalid video replacement unit")
+        media = []
+        for index, m in enumerate(unit, 1):
+            options = dict(video_uploads[m.id], **_caption(m), has_spoiler=getattr(m, "has_media_spoiler", None))
+            if progress:
+                progress.files[options["video"]] = index
+            if len(unit) == 1:
+                response = await send(partial(scoped.send_video, dst, **options))
+            else:
+                from pyrogram.types import InputMediaVideo
+                caption = _AlbumCaption(options["caption"])
+                caption.entities = options["caption_entities"]
+                options["caption"] = caption
+                media.append(InputMediaVideo(media=options.pop("video"), **options))
+        if media:
+            response = await send(partial(scoped.send_media_group, dst, media))
+    elif len(unit) == 1:
         m = unit[0]
         kind = media_kind(m)
         if protected_media[0]:
@@ -556,6 +574,8 @@ async def send_unit(
                 media.append(_input_media(m, kind, value))
             response = await send(partial(scoped.send_media_group, dst, media))
     confirmed = _confirmed(response, len(unit), dst)
+    if video_uploads and any(not getattr(item, "video", None) for item in confirmed):
+        raise UnconfirmedSendError("video delivery not confirmed")
     if scoped is not client:
         for item in confirmed:
             if getattr(item, "_client", None) is scoped:
@@ -630,6 +650,7 @@ async def forward_messages(
     initialize=None,
     group_sizes=None,
     on_unit=None,
+    prepare_unit=None,
 ):
     """Forward exact IDs with an already connected client.
 
@@ -664,6 +685,8 @@ async def forward_messages(
             )
             if "skipped_other_chat" in result:
                 snapshot["skipped_other_chat"] = list(result["skipped_other_chat"])
+            if "video_skips" in result:
+                snapshot["video_skips"] = list(result["video_skips"])
             await on_progress(snapshot)
 
     def pause_result(flood_error=None):
@@ -676,6 +699,30 @@ async def forward_messages(
         return result
 
     async def deliver(unit):
+        if prepare_unit is None:
+            return await send_prepared(unit)
+        if not drop_author:
+            raise ValueError("video preparation requires direct delivery")
+        report = _TransferProgress(on_status, unit_size=len(unit))
+        async def download(current, total):
+            if not report.state or current < report.state.get("current", 0):
+                report.file_index += 1
+                await report.stage("download", current=current, total=total)
+            else:
+                await report.bytes(current, total)
+        async with prepare_unit(client, unit, progress=download) as parts:
+            if [m for part in parts for m in part.messages] != list(unit):
+                raise ValueError("invalid prepared message order")
+            for part in parts:
+                if part.skip:
+                    result["missing"].extend(m.id for m in part.messages)
+                    result.setdefault("video_skips", []).extend(
+                        dict(id=m.id, reason=part.skip) for m in part.messages)
+                    await progress()
+                else:
+                    await send_prepared(part.messages, part.uploads, len(part.fallback))
+
+    async def send_prepared(unit, uploads=None, fallback=0):
         if on_unit is not None:
             await on_unit([m.id for m in unit])
         if flood is not None:
@@ -691,10 +738,13 @@ async def forward_messages(
                 destination.id,
                 drop_author=drop_author,
                 protected=protected,
+                **({"video_uploads": uploads} if uploads else {}),
                 **({"on_status": on_status} if on_status is not None else {}),
                 **({"flood": flood} if flood is not None else {}),
             )
             result["sent"] += len(sent)
+            if fallback:
+                result["video_fallback"] = result.get("video_fallback", 0) + fallback
             result["receipts"].extend({"source": original.id, "chat": destination.id, "id": target.id}
                                       for original, target in zip(unit, sent))
         except _CheckpointError:

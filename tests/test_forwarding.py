@@ -1,6 +1,7 @@
 """Offline exact-ID API tests: deliberately no application or Telegram startup."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import socket
 import types
@@ -88,6 +89,44 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
             client=self.client,
             **kwargs,
         )
+
+    async def test_prepared_album_preserves_caption_and_exact_ids(self):
+        from pyrogram import enums
+        from pyrogram.types import InputMediaVideo
+        unit = [media(i, "document", caption="#tag __literal__", caption_entities=[types.SimpleNamespace(offset=0)])
+                for i in (7, 8)]
+        self.client.send_media_group.side_effect = None
+        self.client.send_media_group.return_value = [types.SimpleNamespace(id=i, video=True) for i in (27, 28)]
+        uploads = {m.id: dict(video=f"{m.id}.mp4", thumb="cover.jpg", supports_streaming=True) for m in unit}
+        result = await self.api.send_unit(self.client, unit, -1002, video_uploads=uploads)
+        self.assertEqual([m.id for m in result], [27, 28])
+        prepared = self.client.send_media_group.await_args.args[1]
+        self.assertTrue(all(isinstance(i, InputMediaVideo) for i in prepared))
+        self.assertEqual([i.media for i in prepared], ["7.mp4", "8.mp4"])
+        self.assertEqual(prepared[0].caption, "#tag __literal__")
+        self.assertEqual(prepared[0].caption.entities[0].offset, 0)
+        self.assertEqual(prepared[0].parse_mode, enums.ParseMode.DISABLED)
+        with self.assertRaises(ValueError):
+            await self.api.send_unit(self.client, unit, -1002, video_uploads={7: uploads[7]})
+
+    async def test_prepared_filter_order_and_no_fallback_after_ambiguous_send(self):
+        self.messages = {i: media(i, "document") for i in (5, 6, 7)}
+        @asynccontextmanager
+        async def prepare(client, unit, **kwargs):
+            yield [types.SimpleNamespace(messages=[msg], uploads={5: {"video": "one.mp4"}} if msg.id == 5 else {},
+                                         fallback=[7] if msg.id == 7 else [],
+                                         skip="incompatible" if msg.id == 6 else "") for msg in unit]
+        # Default send_video response has no video. Never copy this one again.
+        result = await self.run_request([5, 6, 7], prepare_unit=prepare)
+        self.assertEqual(result["sent"], 1)
+        self.assertEqual(result["video_fallback"], 1)
+        self.assertEqual(result["receipts"][0]["source"], 7)
+        self.assertEqual(result["missing"], [6])
+        self.assertEqual(result["video_skips"], [dict(id=6, reason="incompatible")])
+        self.assertEqual(result["failed"][0]["id"], 5)
+        self.messages[5].copy.assert_not_called()
+        self.messages[6].copy.assert_not_called()
+        self.messages[7].copy.assert_awaited_once()
 
     async def test_pause_completes_current_album_and_never_sends_tail(self):
         self.messages = {1:media(1),2:media(2),3:message(3),4:message(4)}
